@@ -99,6 +99,26 @@ class ServerTest(unittest.TestCase):
         status, _, out = request(self.port, "GET", "/" + site["site_id"], headers={"Cookie": cookie})
         self.assertIn(b"hello world", out)
 
+    def test_delete_needs_token_not_update_key(self):
+        site = self.create()
+        path = "/v1/sites/" + site["site_id"]
+        status, _, _ = request(self.port, "DELETE", path, headers=self.auth(site["update_key"]))
+        self.assertEqual(status, 401)
+        status, _, _ = request(self.port, "DELETE", path, headers=self.auth())
+        self.assertEqual(status, 200)
+        status, _, _ = request(self.port, "DELETE", path, headers=self.auth())
+        self.assertEqual(status, 404)
+
+    def test_negative_length_and_odd_cookie(self):
+        site = self.create(password="pw")
+        status, _, _ = request(self.port, "POST", "/" + site["site_id"], raw=b"",
+                               headers={"Content-Length": "-1"})
+        self.assertEqual(status, 400)
+        status, _, out = request(self.port, "GET", "/" + site["site_id"],
+                                 headers={"Cookie": f"u_{site['site_id']}=\u00e9".encode().decode("unicode_escape").encode("latin-1").decode("latin-1")})
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"hello world", out)
+
     def test_robots_txt(self):
         status, _, out = request(self.port, "GET", "/robots.txt")
         self.assertEqual(status, 200)

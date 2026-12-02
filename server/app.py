@@ -2,7 +2,7 @@
 """lavish-share server: a self-hosted backend for `lavish-axi share`.
 
 Implements the ht-ml.app contract lavish-axi speaks (POST /v1/sites, PUT /v1/sites/<id>)
-plus two admin routes (GET /v1/sites, DELETE /v1/sites/<id>), and serves each published
+plus two admin routes that need SHARE_TOKEN (GET /v1/sites, DELETE /v1/sites/<id>), and serves each published
 page read-only at /<site_id>.
 
 Standard library only. Configuration comes from the environment:
@@ -57,7 +57,7 @@ class Config:
         self.data_dir = env.get("DATA_DIR", "/data")
         self.max_html = int(env.get("MAX_HTML_BYTES", str(10 * 1024 * 1024)))
         # JSON escaping can grow a page; allow some headroom on the raw request body.
-        self.max_body = self.max_html * 2 + 4096
+        self.max_body = self.max_html * 3 + 4096
         self.port = int(env.get("PORT", "8080"))
         self.sites_dir = os.path.join(self.data_dir, "sites")
         os.makedirs(self.sites_dir, exist_ok=True)
@@ -210,6 +210,9 @@ def make_handler(cfg):
             except ValueError:
                 self.send_json(411, {"error": "Content-Length required"})
                 return None
+            if length < 0:
+                self.send_json(400, {"error": "bad Content-Length"})
+                return None
             if length > cfg.max_body:
                 self.send_json(413, {"error": f"page too large (limit {cfg.max_html} bytes)"})
                 return None
@@ -262,7 +265,7 @@ def make_handler(cfg):
             want = self.cookie_value(site_id, meta)
             for part in raw.split(";"):
                 name, _, value = part.strip().partition("=")
-                if name == f"u_{site_id}" and hmac.compare_digest(value, want):
+                if name == f"u_{site_id}" and hmac.compare_digest(value.encode("utf-8", "replace"), want.encode()):
                     return True
             return False
 
@@ -322,13 +325,14 @@ def make_handler(cfg):
             if raw is None:
                 return
             form = urllib.parse.parse_qs(raw.decode("utf-8", "replace"))
-            password = (form.get("password") or [""])[0]
+            password = (form.get("password") or [""])[0].strip()
             if not check_password(password, meta["password"]):
                 time.sleep(0.5)
                 return self.password_form(site_id, wrong=True)
+            secure = "; Secure" if cfg.base_url.startswith("https://") else ""
             cookie = (
                 f"u_{site_id}={self.cookie_value(site_id, meta)}; Path=/{site_id}; "
-                "HttpOnly; Secure; SameSite=Lax; Max-Age=2592000"
+                f"HttpOnly; SameSite=Lax; Max-Age=2592000{secure}"
             )
             self.send(303, "", headers={"Location": f"/{site_id}", "Set-Cookie": cookie})
 
@@ -389,10 +393,10 @@ def make_handler(cfg):
         def do_DELETE(self):
             path = urllib.parse.urlsplit(self.path).path
             site_id = self.site_from_api_path(path) if path.startswith("/v1/sites/") else None
-            meta = store.get_meta(site_id) if site_id else None
-            if not meta or not self.authorized_for(meta):
-                return self.send_json(401, {"error": "unauthorized (unknown site or wrong key)"})
-            store.delete(site_id)
+            if not self.is_admin():
+                return self.send_json(401, {"error": "unauthorized"})
+            if not site_id or not store.delete(site_id):
+                return self.send_json(404, {"error": "no such site"})
             self.send_json(200, {"site_id": site_id, "status": "deleted"})
 
     return Handler

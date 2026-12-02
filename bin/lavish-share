@@ -65,6 +65,8 @@ def call(method, path):
             return err.code, json.loads(err.read() or b"{}")
         except json.JSONDecodeError:
             return err.code, {}
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
+        die(f"share server not reachable at {UPSTREAM}: {getattr(err, 'reason', err)}")
 
 
 def load_map():
@@ -116,13 +118,17 @@ def resolve(what):
 def cmd_unpublish(what):
     site_id = resolve(what)
     status, data = call("DELETE", f"/v1/sites/{site_id}")
-    if status != 200:
-        die(f"unpublish failed: HTTP {status} {data.get('error', '')}")
     sites = load_map()
+    known = any(v.get("site_id") == site_id for v in sites.values())
+    if status == 404 and known:
+        print(f"{site_id} was already gone from the server; removed the local record.")
+    elif status != 200:
+        die(f"unpublish failed: HTTP {status} {data.get('error', '')}")
     for f in [f for f, v in sites.items() if v.get("site_id") == site_id]:
         del sites[f]
     save_map(sites)
-    print(f"Unpublished {site_id}. Its link now answers 404.")
+    if status == 200:
+        print(f"Unpublished {site_id}. Its link now answers 404.")
 
 
 def lavish_server_target(port):

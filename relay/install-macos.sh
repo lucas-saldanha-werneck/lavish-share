@@ -39,6 +39,13 @@ cat > "$PLIST" <<PL
 </plist>
 PL
 plutil -lint "$PLIST" >/dev/null
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-sleep 1
-curl -fsS "http://127.0.0.1:${LAVISH_SHARE_RELAY_PORT:-4396}/healthz" >/dev/null && echo "relay up: $LABEL"
+# bootout finishes asynchronously; retry bootstrap for a few seconds.
+for _ in 1 2 3 4 5; do launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break; sleep 1; done
+for _ in $(seq 1 10); do
+  if curl -fsS "http://127.0.0.1:${LAVISH_SHARE_RELAY_PORT:-4396}/healthz" >/dev/null 2>&1; then
+    echo "relay up: $LABEL"; exit 0
+  fi
+  sleep 1
+done
+echo "relay did not answer; see $LOG" >&2
+exit 1

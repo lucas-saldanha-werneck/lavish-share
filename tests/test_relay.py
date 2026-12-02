@@ -89,6 +89,13 @@ class RelayTest(unittest.TestCase):
         b = json.loads(self.post("<p>loose page</p>")[2])
         self.assertNotEqual(a["site_id"], b["site_id"])
 
+    def test_upstream_down_gives_502(self):
+        settings = relay.Settings()
+        settings.upstream = "http://127.0.0.1:1"
+        status, raw = relay.upstream_call(settings, "POST", "/v1/sites", {"html_content": "x"}, "t")
+        self.assertEqual(status, 502)
+        self.assertIn(b"unreachable", raw)
+
     def test_rejects_browser_and_rebinding(self):
         self.assertEqual(self.post("<p>x</p>", {"Origin": "https://evil.test"})[0], 403)
         self.assertEqual(self.post("<p>x</p>", {"Host": "evil.test"})[0], 403)

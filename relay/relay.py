@@ -122,7 +122,7 @@ def find_page_file(page, lavish_state):
 def upstream_call(settings, method, path, body, bearer):
     req = urllib.request.Request(
         settings.upstream + path,
-        data=json.dumps(body).encode("utf-8"),
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         method=method,
         headers={
             "Content-Type": "application/json",
@@ -135,6 +135,9 @@ def upstream_call(settings, method, path, body, bearer):
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()
+    except (urllib.error.URLError, OSError) as err:  # down, unreachable, timed out
+        reason = getattr(err, "reason", err)
+        return 502, json.dumps({"error": f"share server unreachable: {reason}"}).encode("utf-8")
 
 
 def make_handler(settings):
@@ -175,7 +178,7 @@ def make_handler(settings):
             except ValueError:
                 self.reply(411, {"error": "Content-Length required"})
                 return None
-            if length > MAX_BODY:
+            if length < 0 or length > MAX_BODY:
                 self.reply(413, {"error": "page too large"})
                 return None
             try:
