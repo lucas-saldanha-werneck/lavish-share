@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""lavish-share: list and unpublish the read-only copies published through the relay.
+
+  lavish-share list                 every page on the server, newest first
+  lavish-share unpublish <what>     delete one copy; <what> is a site id, its URL, or the
+                                    local HTML file it was published from
+  lavish-share status               relay and server health
+
+Reads the same environment as the relay (LAVISH_SHARE_UPSTREAM, LAVISH_SHARE_TOKEN_FILE,
+LAVISH_SHARE_STATE). If LAVISH_SHARE_UPSTREAM is unset, it is read from
+~/.config/lavish-share/env (KEY=value lines).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def load_env_file():
+    path = os.path.expanduser("~/.config/lavish-share/env")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                key, sep, value = line.strip().partition("=")
+                if sep and not key.startswith("#"):
+                    os.environ.setdefault(key.strip(), value.strip())
+    except FileNotFoundError:
+        pass
+
+
+load_env_file()
+UPSTREAM = os.environ.get("LAVISH_SHARE_UPSTREAM", "").rstrip("/")
+TOKEN_FILE = os.path.expanduser(os.environ.get("LAVISH_SHARE_TOKEN_FILE", "~/.config/lavish-share/token"))
+STATE = os.path.expanduser(os.environ.get("LAVISH_SHARE_STATE", "~/.local/state/lavish-share/sites.json"))
+RELAY_PORT = os.environ.get("LAVISH_SHARE_RELAY_PORT", "4396")
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def token():
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        die(f"publish token not readable at {TOKEN_FILE}")
+
+
+def call(method, path):
+    if not UPSTREAM:
+        die("LAVISH_SHARE_UPSTREAM is not set (env or ~/.config/lavish-share/env)")
+    req = urllib.request.Request(UPSTREAM + path, method=method, headers={
+        "Authorization": f"Bearer {token()}", "User-Agent": "lavish-share-cli"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as err:
+        try:
+            return err.code, json.loads(err.read() or b"{}")
+        except json.JSONDecodeError:
+            return err.code, {}
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
+        die(f"share server not reachable at {UPSTREAM}: {getattr(err, 'reason', err)}")
+
+
+def load_map():
+    try:
+        with open(STATE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_map(data):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE)
+
+
+def cmd_list():
+    status, data = call("GET", "/v1/sites")
+    if status != 200:
+        die(f"list failed: HTTP {status} {data.get('error', '')}")
+    by_site = {v.get("site_id"): f for f, v in load_map().items()}
+    sites = sorted(data.get("sites", []), key=lambda s: s.get("updated") or 0, reverse=True)
+    if not sites:
+        print("No published pages.")
+        return
+    for s in sites:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("updated") or 0))
+        lock = " [password]" if s.get("password") else ""
+        print(f"{when}  {s['url']}{lock}")
+        print(f"    {s.get('title') or '(no title)'}  ({s.get('bytes', 0)} bytes)")
+        if s["site_id"] in by_site:
+            print(f"    from {by_site[s['site_id']]}")
+
+
+def resolve(what):
+    sites = load_map()
+    path = os.path.abspath(os.path.expanduser(what))
+    for candidate in (path, os.path.realpath(path)):
+        if candidate in sites:
+            return sites[candidate]["site_id"]
+    if what.startswith(("http://", "https://")):
+        return what.rstrip("/").rsplit("/", 1)[-1]
+    return what
+
+
+def cmd_unpublish(what):
+    site_id = resolve(what)
+    status, data = call("DELETE", f"/v1/sites/{site_id}")
+    sites = load_map()
+    known = any(v.get("site_id") == site_id for v in sites.values())
+    if status == 404 and known:
+        print(f"{site_id} was already gone from the server; removed the local record.")
+    elif status != 200:
+        die(f"unpublish failed: HTTP {status} {data.get('error', '')}")
+    for f in [f for f, v in sites.items() if v.get("site_id") == site_id]:
+        del sites[f]
+    save_map(sites)
+    if status == 200:
+        print(f"Unpublished {site_id}. Its link now answers 404.")
+
+
+def lavish_server_target(port):
+    """Where the running Lavish server sends "Publish link": read from its environment.
+    A server started before LAVISH_AXI_HTML_APP_API_URL was set still publishes to ht-ml.app."""
+    try:
+        pids = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                              capture_output=True, text=True, timeout=10).stdout.split()
+        if not pids:
+            return None
+        env = subprocess.run(["ps", "eww", "-p", pids[0]], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    for word in env.split():
+        if word.startswith("LAVISH_AXI_HTML_APP_API_URL="):
+            return word.split("=", 1)[1]
+    return "https://api.ht-ml.app (third-party default)"
+
+
+def cmd_status():
+    for name, url in (("relay", f"http://127.0.0.1:{RELAY_PORT}/healthz"), ("server", f"{UPSTREAM}/healthz")):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "lavish-share-cli"})
+            with urllib.request.urlopen(req, timeout=10):
+                print(f"{name}: ok ({url})")
+        except Exception as err:  # noqa: BLE001 - report anything
+            print(f"{name}: DOWN ({url}): {err}")
+    port = os.environ.get("LAVISH_AXI_PORT", "4387")
+    target = lavish_server_target(port)
+    if target is None:
+        print(f"lavish server: not running on port {port}")
+    else:
+        ok = target.rstrip("/") == f"http://127.0.0.1:{RELAY_PORT}"
+        print(f"lavish server (port {port}) publishes to: {target}" + ("" if ok else "  <-- NOT the relay; restart Lavish"))
+
+
+def main(argv):
+    if len(argv) >= 1 and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if argv == ["list"]:
+        return cmd_list()
+    if argv == ["status"]:
+        return cmd_status()
+    if len(argv) == 2 and argv[0] == "unpublish":
+        return cmd_unpublish(argv[1])
+    die(__doc__.strip(), 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
